@@ -88,6 +88,26 @@ final class Socket: @unchecked Sendable {
         }
     }
 
+    /// Close the current channel without tearing down the EventLoopGroup,
+    /// so subsequent `getChannel(...)` calls can reconnect. Use this on
+    /// volume unload — the extension process lives across mount cycles,
+    /// but its TCP channel to the Rust side is per-session.
+    func reset() {
+        let toClose: Channel? = channelLock.withLock {
+            pendingConnection = nil
+            let existing = channel
+            channel = nil
+            return existing
+        }
+
+        failAllPromises(SocketError.notConnected)
+
+        if let toClose, toClose.isActive {
+            toClose.close(mode: .all, promise: nil)
+        }
+        log.d("Socket reset (channel closed, group retained)")
+    }
+
     private func getChannel() throws -> Channel {
         let connectFuture = try getConnectionFuture()
         do {

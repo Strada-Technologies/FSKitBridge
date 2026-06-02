@@ -479,31 +479,43 @@ extension Volume: FSVolume.Operations {
             "enumerateDirectory: \(directory.name.string ?? "") (id = \(directory.id))"
         )
 
-        var request = Pb_EnumerateDirectory()
-        request.directoryID = directory.entryID
-        request.cookie = cookie.rawValue
-        request.verifier = verifier.rawValue
+        // FSKit only re-calls enumerateDirectory when the packer fills. A single
+        // agent batch under-fills it, which FSKit reads as end-of-directory and
+        // caps listings at one page. Keep pulling batches (advancing the cookie)
+        // until the packer is full or the directory is exhausted.
+        var currentCookie = cookie
 
-        switch try await socket.send(content: .enumerateDirectory(request)) {
-        case .directoryEntries(let entries):
-            for entry in entries.entries {
-                let item = items.upsert(entry.item, inParent: directory.id)
-                if !packer.packEntry(
-                    name: item.name,
-                    itemType: item.attributes.type,
-                    itemID: item.attributes.fileID,
-                    nextCookie: FSDirectoryCookie(entry.nextCookie),
-                    attributes: attributes != nil ? item.attributes : nil
-                ) {
-                    break
+        while true {
+            var request = Pb_EnumerateDirectory()
+            request.directoryID = directory.entryID
+            request.cookie = currentCookie.rawValue
+            request.verifier = verifier.rawValue
+
+            switch try await socket.send(content: .enumerateDirectory(request)) {
+            case .directoryEntries(let entries):
+                if entries.entries.isEmpty {
+                    return FSDirectoryVerifier(entries.verifier)
                 }
+                for entry in entries.entries {
+                    let item = items.upsert(entry.item, inParent: directory.id)
+                    if !packer.packEntry(
+                        name: item.name,
+                        itemType: item.attributes.type,
+                        itemID: item.attributes.fileID,
+                        nextCookie: FSDirectoryCookie(entry.nextCookie),
+                        attributes: attributes != nil ? item.attributes : nil
+                    ) {
+                        // Packer full; FSKit resumes from the last packed cookie.
+                        return FSDirectoryVerifier(entries.verifier)
+                    }
+                    currentCookie = FSDirectoryCookie(entry.nextCookie)
+                }
+            case .posixError(let code):
+                log.posixError("enumerateDirectory", code)
+                throw fs_errorForPOSIXError(code)
+            default:
+                throw fs_errorForPOSIXError(POSIXError.ENOENT.rawValue)
             }
-            return FSDirectoryVerifier(entries.verifier)
-        case .posixError(let code):
-            log.posixError("enumerateDirectory", code)
-            throw fs_errorForPOSIXError(code)
-        default:
-            throw fs_errorForPOSIXError(POSIXError.ENOENT.rawValue)
         }
     }
 

@@ -90,6 +90,15 @@ final class Bridge: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         log.d("unloadResource")
+
+        // The extension process lives across mount cycles (FSKit treats it
+        // as a long-lived host). If we don't close the per-session state
+        // here, the next mount inherits a stale NIO channel to the prior
+        // Rust process and FSKit refuses with "Resource busy" /
+        // NIOConnectionError. Reset the socket channel; keep the
+        // EventLoopGroup so reconnect works on the next loadResource.
+        socket.reset()
+
         reply(nil)
     }
 
